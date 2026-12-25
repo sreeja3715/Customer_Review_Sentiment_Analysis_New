@@ -49,6 +49,17 @@ The trained model is saved to `models/sentiment_pipeline.joblib`.
 4. Choose **Create app**, select your repository, branch, and `app.py`.
 5. Deploy.
 6. Open the app URL and upload your CSV in the **Train model** tab.
+## 5. Model Performance
+
+- **Algorithm:** TF-IDF + Logistic Regression
+- **Dataset:** Clothing Customer Reviews
+- **Total Reviews:** 22,641
+- **Sentiment Classes:** Positive, Neutral, Negative
+- **Accuracy:** 78.98%
+
+## Live Demo
+
+[Open Streamlit App](https://customerreviewsentimentanalysisnew-h9cgpq473dz2xu77npdr3u.streamlit.app/)
 
 ## Important
 - The ZIP contains the application code, not your private dataset or previously trained model.

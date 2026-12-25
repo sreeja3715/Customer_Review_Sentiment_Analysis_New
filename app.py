@@ -1,286 +1,371 @@
 
+import streamlit as st
+import pandas as pd
 import os
 import joblib
-import pandas as pd
-import streamlit as st
 
+from pathlib import Path
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import Pipeline
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from sklearn.metrics import (
+    accuracy_score,
+    confusion_matrix,
+    classification_report
+)
 
-# Page settings
+# ---------------- PAGE CONFIG ----------------
+
 st.set_page_config(
     page_title="Customer Review Sentiment Analysis",
-    page_icon="💬",
+    page_icon="📊",
     layout="wide"
 )
 
-st.title("💬 Customer Review Sentiment Analysis")
+st.title("Customer Review Sentiment Analysis")
 st.write(
-    "Train a sentiment model from your review dataset, "
-    "then classify new customer reviews."
+    "Analyze customer reviews and predict "
+    "Positive, Negative, or Neutral sentiment."
 )
 
-MODEL_PATH = "models/sentiment_pipeline.joblib"
-os.makedirs("models", exist_ok=True)
+# ---------------- FILE PATHS ----------------
 
+DATA_PATH = Path(
+    "data/Womens Clothing E-Commerce Reviews (2).csv"
+)
 
-def sentiment_from_rating(rating):
-    try:
-        rating = float(rating)
-    except (TypeError, ValueError):
+MODEL_PATH = Path("models/sentiment_pipeline.joblib")
+
+# ---------------- LOAD DATASET ----------------
+
+@st.cache_data
+def load_dataset():
+    if not DATA_PATH.exists():
         return None
 
-    if rating <= 2:
-        return "Negative"
-    elif rating == 3:
-        return "Neutral"
-    elif rating >= 4:
-        return "Positive"
+    data = pd.read_csv(DATA_PATH)
 
-    return None
+    # Normalize column names
+    data.columns = (
+        data.columns.str.strip()
+        .str.lower()
+        .str.replace(" ", "_", regex=False)
+    )
+
+    return data
 
 
-tab_train, tab_predict, tab_about = st.tabs(
-    ["Train model", "Predict sentiment", "About"]
+df = load_dataset()
+
+if df is None:
+    st.error(
+        "Dataset not found. Please check the CSV file "
+        "inside the data folder."
+    )
+    st.stop()
+
+st.success("Dataset loaded successfully!")
+
+# ---------------- PREPROCESSING ----------------
+
+review_column = None
+
+for col in [
+    "review_text",
+    "review",
+    "text",
+    "cleaned_review"
+]:
+    if col in df.columns:
+        review_column = col
+        break
+
+if review_column is None:
+    st.error("Review text column not found.")
+    st.stop()
+
+df = df.dropna(subset=[review_column]).copy()
+
+df[review_column] = df[review_column].astype(str).str.strip()
+
+df = df[df[review_column] != ""]
+
+# ---------------- SENTIMENT LABELS ----------------
+
+if "sentiment" in df.columns:
+    df["sentiment"] = df["sentiment"].astype(str).str.strip().str.title()
+    df = df[
+        df["sentiment"].isin(
+            ["Positive", "Negative", "Neutral"]
+        )
+    ]
+    df["label"] = df["sentiment"]
+
+elif "label" in df.columns:
+    df["label"] = df["label"].astype(str).str.strip().str.title()
+    df = df[
+        df["label"].isin(
+            ["Positive", "Negative", "Neutral"]
+        )
+    ]
+
+elif "target" in df.columns:
+    df["label"] = df["target"].astype(str).str.strip().str.title()
+    df = df[
+        df["label"].isin(
+            ["Positive", "Negative", "Neutral"]
+        )
+    ]
+
+elif "rating" in df.columns:
+    df["rating"] = pd.to_numeric(
+        df["rating"], errors="coerce"
+    )
+
+    df = df.dropna(subset=["rating"])
+
+    df["label"] = df["rating"].apply(
+        lambda x: (
+            "Negative" if x <= 2
+            else "Neutral" if x == 3
+            else "Positive"
+        )
+    )
+
+else:
+    st.error(
+        "Sentiment, label, target, or rating column not found."
+    )
+    st.stop()
+
+df = df[
+    df["label"].isin(
+        ["Positive", "Negative", "Neutral"]
+    )
+]
+
+if df["label"].nunique() < 2:
+    st.error("At least two sentiment classes are required.")
+    st.stop()
+
+st.write("Total Valid Reviews:", len(df))
+
+# ---------------- MODEL PATH ----------------
+
+os.makedirs("models", exist_ok=True)
+
+# Load previously saved model if available
+if "model" not in st.session_state:
+    st.session_state.model = None
+
+if "model_metrics" not in st.session_state:
+    st.session_state.model_metrics = None
+
+if st.session_state.model is None and MODEL_PATH.exists():
+    try:
+        st.session_state.model = joblib.load(MODEL_PATH)
+        st.success("Previously trained model loaded!")
+    except Exception:
+        st.warning(
+            "Saved model could not be loaded. "
+            "Please train the model again."
+        )
+
+# ---------------- TABS ----------------
+
+tab1, tab2, tab3 = st.tabs(
+    ["Train Model", "Predict Sentiment", "About"]
 )
 
 # ---------------- TRAIN MODEL ----------------
 
-with tab_train:
-    st.subheader("1. Upload your review dataset")
+with tab1:
 
-    uploaded = st.file_uploader(
-        "Upload a CSV file",
-        type=["csv"]
-    )
+    st.header("Model Training")
 
-    if uploaded is not None:
-        try:
-            df = pd.read_csv(uploaded)
+    st.write("Dataset Preview")
+    st.dataframe(df.head())
 
-            st.write("### Dataset preview")
-            st.dataframe(df.head(8), use_container_width=True)
+    st.write("Sentiment Distribution")
+    st.bar_chart(df["label"].value_counts())
 
-            # Normalize column names
-            df.columns = [
-                str(c).strip().lower().replace(" ", "_")
-                for c in df.columns
-            ]
+    if st.button("Train Model"):
 
-            # Find review column
-            review_col = next(
-                (
-                    c for c in [
-                        "review_text",
-                        "review",
-                        "text",
-                        "cleaned_review"
-                    ]
-                    if c in df.columns
-                ),
-                None
+        X = df[review_column]
+        y = df["label"]
+
+        with st.spinner("Training model..."):
+
+            X_train, X_test, y_train, y_test = train_test_split(
+                X,
+                y,
+                test_size=0.2,
+                random_state=42,
+                stratify=y
             )
 
-            # Find rating or sentiment column
-            rating_col = next(
+            model = Pipeline([
                 (
-                    c for c in ["rating", "score", "stars"]
-                    if c in df.columns
+                    "tfidf",
+                    TfidfVectorizer(
+                        max_features=10000,
+                        ngram_range=(1, 2),
+                        stop_words="english"
+                    )
                 ),
-                None
+                (
+                    "classifier",
+                    LogisticRegression(
+                        max_iter=1000,
+                        class_weight="balanced"
+                    )
+                )
+            ])
+
+            model.fit(X_train, y_train)
+
+            predictions = model.predict(X_test)
+
+            accuracy = accuracy_score(
+                y_test, predictions
             )
 
-            sentiment_col = next(
-                (
-                    c for c in ["sentiment", "label", "target"]
-                    if c in df.columns
-                ),
-                None
+            cm = confusion_matrix(
+                y_test,
+                predictions,
+                labels=["Negative", "Neutral", "Positive"]
             )
 
-            if review_col is None:
-                st.error(
-                    "Review column not found. "
-                    "Expected Review Text, review_text, "
-                    "review or cleaned_review."
-                )
+            report = classification_report(
+                y_test,
+                predictions,
+                labels=["Negative", "Neutral", "Positive"],
+                output_dict=True,
+                zero_division=0
+            )
 
-            elif sentiment_col is None and rating_col is None:
-                st.error(
-                    "Dataset must contain either a rating "
-                    "column or a sentiment column."
-                )
+            joblib.dump(model, MODEL_PATH)
 
-            else:
-                work = pd.DataFrame()
-                work["review_text"] = df[review_col].fillna("").astype(str)
+            st.session_state.model = model
 
-                if sentiment_col is not None:
-                    work["sentiment"] = (
-                        df[sentiment_col]
-                        .fillna("")
-                        .astype(str)
-                        .str.strip()
-                        .str.title()
-                    )
-                else:
-                    work["sentiment"] = df[rating_col].apply(
-                        sentiment_from_rating
-                    )
+            st.session_state.model_metrics = {
+                "accuracy": accuracy,
+                "confusion_matrix": cm,
+                "report": report
+            }
 
-                work = work[
-                    (work["review_text"].str.strip() != "")
-                    & work["sentiment"].isin(
-                        ["Positive", "Neutral", "Negative"]
-                    )
-                ]
+        st.success("Model trained and saved successfully!")
 
-                st.success(
-                    f"Dataset loaded successfully! "
-                    f"Valid reviews: {len(work)}"
-                )
+    # Display metrics
+    if st.session_state.model_metrics is not None:
 
-                st.write("### Sentiment distribution")
-                st.bar_chart(work["sentiment"].value_counts())
+        metrics = st.session_state.model_metrics
 
-                if st.button("Train Model"):
-                    if len(work) < 10:
-                        st.error(
-                            "At least 10 valid reviews are needed."
-                        )
-                    elif work["sentiment"].nunique() < 2:
-                        st.error(
-                            "At least two sentiment classes are needed."
-                        )
-                    else:
-                        X = work["review_text"]
-                        y = work["sentiment"]
+        st.subheader("Model Performance")
 
-                        class_counts = y.value_counts()
-                        stratify_value = (
-                            y if class_counts.min() >= 2 else None
-                        )
+        st.metric(
+            "Accuracy",
+            f"{metrics['accuracy'] * 100:.2f}%"
+        )
 
-                        X_train, X_test, y_train, y_test = train_test_split(
-                            X,
-                            y,
-                            test_size=0.2,
-                            random_state=42,
-                            stratify=stratify_value
-                        )
+        st.subheader("Confusion Matrix")
 
-                        model = Pipeline([
-                            (
-                                "tfidf",
-                                TfidfVectorizer(
-                                    max_features=30000,
-                                    ngram_range=(1, 2),
-                                    stop_words="english"
-                                )
-                            ),
-                            (
-                                "classifier",
-                                LogisticRegression(
-                                    max_iter=1000,
-                                    class_weight="balanced"
-                                )
-                            )
-                        ])
+        cm_df = pd.DataFrame(
+            metrics["confusion_matrix"],
+            index=["Negative", "Neutral", "Positive"],
+            columns=["Negative", "Neutral", "Positive"]
+        )
 
-                        with st.spinner("Training model..."):
-                            model.fit(X_train, y_train)
+        st.dataframe(cm_df)
 
-                        predictions = model.predict(X_test)
-                        accuracy = accuracy_score(y_test, predictions)
+        st.subheader("Classification Report")
 
-                        joblib.dump(model, MODEL_PATH)
+        report_df = pd.DataFrame(
+            metrics["report"]
+        ).transpose()
 
-                        st.success("Model trained and saved successfully!")
-
-                        st.metric(
-                            "Model Accuracy",
-                            f"{accuracy * 100:.2f}%"
-                        )
-
-                        st.write("### Classification Report")
-                        st.text(
-                            classification_report(
-                                y_test,
-                                predictions,
-                                zero_division=0
-                            )
-                        )
-
-                        st.write("### Confusion Matrix")
-                        labels = sorted(work["sentiment"].unique())
-                        cm = confusion_matrix(
-                            y_test,
-                            predictions,
-                            labels=labels
-                        )
-                        st.write(
-                            pd.DataFrame(
-                                cm,
-                                index=labels,
-                                columns=labels
-                            )
-                        )
-
-        except Exception as e:
-            st.error(f"Error: {e}")
-
+        st.dataframe(report_df.round(3))
 
 # ---------------- PREDICT SENTIMENT ----------------
 
-with tab_predict:
-    st.subheader("Predict customer review sentiment")
+with tab2:
 
-    if os.path.exists(MODEL_PATH):
-        try:
-            model = joblib.load(MODEL_PATH)
+    st.header("Predict Customer Sentiment")
 
-            review = st.text_area(
-                "Enter a customer review",
-                placeholder="Type your review here..."
-            )
+    if st.session_state.model is None:
 
-            if st.button("Predict Sentiment"):
-                if review.strip():
-                    prediction = model.predict([review])[0]
-
-                    st.success(
-                        f"Predicted Sentiment: {prediction}"
-                    )
-                else:
-                    st.warning("Please enter a review.")
-
-        except Exception as e:
-            st.error(f"Could not load model: {e}")
-    else:
-        st.info(
-            "Please train the model first using the Train model tab."
+        st.warning(
+            "Please train the model first in the Train Model tab."
         )
 
+    else:
+
+        review = st.text_area(
+            "Enter Customer Review",
+            placeholder="Type your customer review here..."
+        )
+
+        if st.button("Predict Sentiment"):
+
+            if review.strip():
+
+                prediction = st.session_state.model.predict(
+                    [review]
+                )[0]
+
+                probabilities = (
+                    st.session_state.model.predict_proba(
+                        [review]
+                    )[0]
+                )
+
+                st.subheader("Prediction Result")
+
+                if prediction == "Positive":
+                    st.success("Positive Sentiment")
+
+                elif prediction == "Negative":
+                    st.error("Negative Sentiment")
+
+                else:
+                    st.info("Neutral Sentiment")
+
+                probability_df = pd.DataFrame({
+                    "Sentiment": st.session_state.model.classes_,
+                    "Probability": probabilities
+                })
+
+                st.subheader("Prediction Probabilities")
+
+                st.bar_chart(
+                    probability_df.set_index("Sentiment")
+                )
+
+            else:
+                st.warning("Please enter a review.")
 
 # ---------------- ABOUT ----------------
 
-with tab_about:
-    st.subheader("About this project")
+with tab3:
+
+    st.header("About This Project")
 
     st.write("""
-    This project analyzes customer reviews and classifies
-    them into three sentiment categories:
+    Customer Review Sentiment Analysis is a Machine Learning
+    project that classifies customer reviews into three
+    sentiment categories.
 
+    **Algorithm:** Logistic Regression
+
+    **Feature Extraction:** TF-IDF
+
+    **Dataset:** Women's Clothing E-Commerce Reviews
+
+    **Sentiment Classes:**
     - Positive
-    - Neutral
     - Negative
+    - Neutral
 
-    Machine Learning Algorithm: Logistic Regression
-
-    Text Feature Extraction: TF-IDF
-
-    Framework: Streamlit
+    **Framework:** Streamlit
     """)
